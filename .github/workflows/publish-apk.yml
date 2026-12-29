@@ -1,0 +1,96 @@
+name: Publish APK to Release
+
+on:
+  push:
+    branches:
+      - upload-staging
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout staging branch
+        uses: actions/checkout@v4
+        with:
+          ref: upload-staging
+          fetch-depth: 1
+
+      - name: Verify chunks and atomically update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          MANIFEST="upload-staging-payload/manifest.json"
+          if [ ! -f "$MANIFEST" ]; then
+            echo "No manifest found; aborting safely."
+            exit 1
+          fi
+
+          TAG=$(jq -r '.tag // "v1.0"' "$MANIFEST")
+          FILE_NAME=$(jq -r '.fileName // "KarotakMikroOne_v1.0.apk"' "$MANIFEST")
+          EXPECTED_SHA=$(jq -r '.sha256 // ""' "$MANIFEST" | tr '[:lower:]' '[:upper:]')
+          EXPECTED_SIZE=$(jq -r '.sizeBytes // 0' "$MANIFEST")
+          CHUNK_COUNT=$(jq -r '.chunkCount // 0' "$MANIFEST")
+
+          if ! echo "$TAG" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+            echo "Invalid tag format"; exit 1
+          fi
+          if ! echo "$FILE_NAME" | grep -Eq '^[A-Za-z0-9._-]+\.apk$'; then
+            echo "Invalid file name"; exit 1
+          fi
+          if ! echo "$EXPECTED_SHA" | grep -Eq '^[A-F0-9]{64}$'; then
+            echo "Invalid SHA-256"; exit 1
+          fi
+          if ! echo "$EXPECTED_SIZE" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "Invalid sizeBytes"; exit 1
+          fi
+          if ! echo "$CHUNK_COUNT" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "Invalid chunkCount"; exit 1
+          fi
+
+          OUT_PATH="/tmp/${FILE_NAME}"
+          rm -f "$OUT_PATH"
+          for i in $(seq 0 $((CHUNK_COUNT - 1))); do
+            PART=$(printf "upload-staging-payload/chunks/part_%03d" "$i")
+            if [ ! -f "$PART" ]; then
+              echo "Missing chunk: $PART"; exit 1
+            fi
+            cat "$PART" >> "$OUT_PATH"
+          done
+
+          ACTUAL_SIZE=$(stat -c%s "$OUT_PATH")
+          ACTUAL_SHA=$(sha256sum "$OUT_PATH" | awk '{print toupper($1)}')
+          echo "Size: actual=$ACTUAL_SIZE expected=$EXPECTED_SIZE"
+          echo "SHA256: actual=$ACTUAL_SHA expected=$EXPECTED_SHA"
+
+          if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ]; then
+            echo "Size mismatch! Release untouched."; exit 1
+          fi
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "SHA-256 mismatch! Release untouched."; exit 1
+          fi
+
+          SIZE_MB=$(awk -v b="$ACTUAL_SIZE" 'BEGIN { printf "%.2f MB", b / 1048576 }')
+          TODAY_RIYADH=$(TZ=Asia/Riyadh date +%Y-%m-%d)
+          NOTES="Official Android APK release (${SIZE_MB}, Updated ${TODAY_RIYADH}, SHA-256: ${ACTUAL_SHA})."
+
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" \
+              --title "Karotak MikroTik Number One ${TAG}" \
+              --notes "$NOTES"
+          fi
+
+          gh release upload "$TAG" "$OUT_PATH" --repo "${{ github.repository }}" --clobber
+          gh release edit "$TAG" --repo "${{ github.repository }}" --notes "$NOTES"
+          echo "Successfully published ${FILE_NAME} (${SIZE_MB}) to ${TAG}!"
+
+      - name: Delete temporary upload-staging branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/upload-staging" || true
